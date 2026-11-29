@@ -30,6 +30,11 @@ class _DialpadScreenState extends State<DialpadScreen> {
   void initState() {
     super.initState();
     account = widget.sipService.account;
+    if (currentCallState.state == "Входящий вызов...") {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showCallDialog(context);
+      });
+    }
     // СЛУШАЕМ СТАТУС ЗВОНКА. Если пошел вызов — открываем карточку управления звонком
     _callStatusSubscription = sipCallStateStream.listen((callStatus) {
       // ПРОВЕРЯЕМ, ЧТО ВИДЖЕТ СУЩЕСТВУЕТ В ДЕРЕВЕ
@@ -94,12 +99,23 @@ class _DialpadScreenState extends State<DialpadScreen> {
         // dialogContext чтобы не путаться
         return StreamBuilder<SipCallState>(
           stream: sipCallStateStream,
-          initialData: SipCallState(state: "Вызываю...", statusCode: 180),
+          initialData: currentCallState,
           builder: (context, snapshot) {
             final callState = snapshot.data;
-            final currentCallState = callState?.state ?? "Завершен";
+            final stateText = callState?.state ?? "Завершен";
+            final bool isIncoming = stateText == "Входящий вызов...";
+            // Определяем заголовок
+            String displayTitle;
+            if (callState != null && callState.remoteNumber.isNotEmpty) {
+              displayTitle = formatPhoneNumber(callState.remoteNumber);
+            } else if (_inputNumber.isNotEmpty) {
+              displayTitle = formatPhoneNumber(_inputNumber);
+            } else {
+              displayTitle = isIncoming ? "Входящий вызов" : "Разговор";
+            }
+
             // Если звонок завершился на стороне АТС/собеседника — автоматически закрываем окно
-            if (currentCallState == "Завершен") {
+            if (stateText == "Завершен") {
               // Используем Future.microtask вместо addPostFrameCallback.
               // Это гарантирует выполнение pop() сразу после завершения текущего цикла сборки виджета.
               Future.microtask(() async {
@@ -124,8 +140,7 @@ class _DialpadScreenState extends State<DialpadScreen> {
               }
               */
             }
-            // Проверяем, является ли звонок входящим в данный момент
-            final bool isIncoming = currentCallState == "Входящий вызов...";
+
             return Container(
               padding: const EdgeInsets.all(32),
               height: 320,
@@ -133,11 +148,7 @@ class _DialpadScreenState extends State<DialpadScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Text(
-                    isIncoming
-                        ? "Входящий звонок"
-                        : (_inputNumber.isEmpty
-                              ? "Разговор"
-                              : formatPhoneNumber(_inputNumber)),
+                    displayTitle,
                     style: const TextStyle(
                       fontSize: 28,
                       fontWeight: FontWeight.bold,
@@ -146,7 +157,7 @@ class _DialpadScreenState extends State<DialpadScreen> {
                   ),
                   const SizedBox(height: 12),
                   Text(
-                    currentCallState,
+                    stateText,
                     style: TextStyle(
                       fontSize: 18,
                       color: Colors.indigo.shade100,
@@ -195,7 +206,7 @@ class _DialpadScreenState extends State<DialpadScreen> {
                       ),
                       // КНОПКА ОТВЕТА (Появляется ТОЛЬКО при входящем звонке)
                       if (isIncoming) ...[
-                        const SizedBox(width: 40), // Отступ между кнопками
+                        const SizedBox(width: 40),
                         IconButton(
                           icon: const Icon(Icons.call, size: 36),
                           color: Colors.white,
@@ -205,8 +216,7 @@ class _DialpadScreenState extends State<DialpadScreen> {
                           ),
                           onPressed: () {
                             if (mounted) {
-                              widget.sipService
-                                  .answer(); // Поднять трубку в PJSIP
+                              widget.sipService.answer(); // Поднять трубку
                               // Окно НЕ закрываем, так как статус сменится на "Разговор"
                             }
                           },
@@ -331,7 +341,7 @@ class _DialpadScreenState extends State<DialpadScreen> {
                           child: Text(
                             _inputNumber.isEmpty
                                 ? "Введите номер"
-                                : formatPhoneNumber(_inputNumber),
+                                : formatDisplayNumber(_inputNumber),
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 31,
