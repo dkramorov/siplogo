@@ -17,3 +17,6 @@ String formatPhoneNumber(String rawNumber) {
 
   return buffer.toString();
 }
+String formatDisplayNumber(String num) {
+  return num.length >= 7 ? formatPhoneNumber(num) : num;
+}
