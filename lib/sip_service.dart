@@ -7,7 +7,7 @@ import 'package:ffi/ffi.dart';
 import 'pjsip_bindings.dart'; // сгенерированный файл биндингов
 
 // Глобальная ссылка на биндинги, чтобы колбэки имели к ней доступ
-PjsipBindings? _pjsipGlobal;
+late PjsipBindings _pjsipGlobal;
 
 // Глобальный ID активного звонка (-1 означает, что звонков нет)
 int _activeCallId = -1;
@@ -22,18 +22,21 @@ final StreamController<SipCallState> _callStateStream =
     StreamController<SipCallState>.broadcast();
 Stream<SipCallState> get sipCallStateStream => _callStateStream.stream;
 
+// Актуальное состояние звонка
+SipCallState _lastCallState = SipCallState(state: 'Завершен');
+SipCallState get currentCallState => _lastCallState;
+void _emitCallState(SipCallState newState) {
+  _lastCallState = newState;
+  _callStateStream.add(newState);
+}
+
 // ГЛОБАЛЬНЫЙ КОЛБЭК ДЛЯ КОММУТАЦИИ ЗВУКА В РАЗГОВОРЕ
 void dartOnCallMediaState(int callId) {
-  final global = _pjsipGlobal;
-  if (global == null) {
-    print("[⚠️ PJSIP Media] Биндинги PJSIP не инициализированы, пропускаем.");
-    return;
-  }
   print("[🎧 PJSIP Media] Медиа-поток звонка изменился! Проверяем порты...");
   // 1. Выделяем память под структуру информации о звонке
   final callInfo = calloc<pjsua_call_info>();
   // 2. Наполняем структуру актуальными данными из ядра PJSIP
-  final status = global.pjsua_call_get_info(callId, callInfo);
+  final status = _pjsipGlobal.pjsua_call_get_info(callId, callInfo);
   if (status == 0) {
     // 3.Забираем ID аудио-слота прямо из структуры callInfo
     // ffigen маппит его как conf_slot (проверьте в биндингах, если будет ругаться, возможно conf_slot$1)
@@ -45,9 +48,9 @@ void dartOnCallMediaState(int callId) {
       );
       // Слот под номером 0 — это системный микрофон и динамик Mac по умолчанию.
       // Соединяем: звук из АТС (звонка) -> направляем в динамики Mac
-      global.pjsua_conf_connect(callConfSlot, 0);
+      _pjsipGlobal.pjsua_conf_connect(callConfSlot, 0);
       // Соединяем: звук с микрофона Mac -> направляем обратно в АТС (собеседнику)
-      global.pjsua_conf_connect(0, callConfSlot);
+      _pjsipGlobal.pjsua_conf_connect(0, callConfSlot);
       print("[✅ PJSIP Media] Звуковой мост успешно построен в обе стороны!");
     } else {
       print("[⚠️ PJSIP Media] Звонок активен, но аудио-слот еще не выделен.");
@@ -55,7 +58,7 @@ void dartOnCallMediaState(int callId) {
 
     // АКТИВАЦИЯ И ВЫВОД ВИДЕО-ОКНА SDL2
     // Запрашиваем у PJSIP индекс видео-окна, которое закрепилось за этим звонком
-    final int videoWinId = global.pjsua_call_get_vid_win(callId);
+    final int videoWinId = _pjsipGlobal.pjsua_call_get_vid_win(callId);
 
     if (videoWinId != -1) {
       print(
@@ -63,13 +66,13 @@ void dartOnCallMediaState(int callId) {
       );
 
       // Явно командуем PJSIP и SDL2 отобразить окно на экране (1 = TRUE)
-      final int winStatus = global.pjsua_vid_win_set_show(videoWinId, 1);
+      final int winStatus = _pjsipGlobal.pjsua_vid_win_set_show(videoWinId, 1);
       if (winStatus == 0) {
         print("[✅ PJSIP Video] Окно SDL2 успешно выведено на экран macOS!");
 
         // 🚨 РАЗБЛОКИРУЕМ ОТПРАВКУ ВИДЕО С КАМЕРЫ (Снимаем с паузы)
         // Аргументы: call_id, индекс видеопотока (обычно 0), операция (1 = PJSUA_CALL_VID_STRM_START)
-        final int vidStreamStatus = global.pjsua_call_set_vid_strm(
+        final int vidStreamStatus = _pjsipGlobal.pjsua_call_set_vid_strm(
           callId,
           pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_START_TRANSMIT,
           ffi.nullptr,
@@ -105,38 +108,52 @@ void dartOnCallMediaState(int callId) {
 
 // ГЛОБАЛЬНЫЙ КОЛБЭК ДЛЯ ОТСЛЕЖИВАНИЯ СТАТУСА ЗВОНКА
 void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
-  final global = _pjsipGlobal;
-  if (global == null) {
-    print("[⚠️ PJSIP Call] Биндинги PJSIP не инициализированы, пропускаем.");
-    return;
-  }
   final callInfo = calloc<pjsua_call_info>();
-  final status = global.pjsua_call_get_info(callId, callInfo);
+  final status = _pjsipGlobal.pjsua_call_get_info(callId, callInfo);
   if (status == 0) {
     // Получаем текущее состояние звонка (enum pjsip_inv_state)
     final state = callInfo.ref.state;
-    print(
-      "[📞 PJSIP Call] Изменение статуса звонка. Состояние: ${state.value}",
-    );
-    // pjsip_inv_state: 0 = NULL, 1 = INCOMING, 2 = EARLY, 3 = CALLING (идёт гудок), 4 = CONNECTING, 5 = CONFIRMED (разговор), 6 = DISCONNECTED (сброс)
-    if (state.value == 1) {
-      _callStateStream.add(
-        SipCallState(state: "Входящий вызов...", statusCode: state.value),
+    // role: PJSIP_ROLE_UAS (1) — входящий звонок, PJSIP_ROLE_UAC (0) — исходящий
+    final isIncomingCall = callInfo.ref.role == pjsip_role_e.PJSIP_ROLE_UAS;
+    print("[📞 PJSIP Call] Статус: ${state.value}, входящий: $isIncomingCall");
+
+    if (state == pjsip_inv_state.PJSIP_INV_STATE_INCOMING ||
+        (state == pjsip_inv_state.PJSIP_INV_STATE_EARLY && isIncomingCall)) {
+      _emitCallState(
+        SipCallState(
+          state: "Входящий вызов...",
+          statusCode: state.value,
+          remoteNumber: _lastCallState.remoteNumber,
+        ),
       );
       _activeCallId = callId;
-    } else if (state.value == 3 || state.value == 4) {
-      _callStateStream.add(
-        SipCallState(state: "Вызываю...", statusCode: state.value),
+    } else if (state == pjsip_inv_state.PJSIP_INV_STATE_CALLING ||
+        state == pjsip_inv_state.PJSIP_INV_STATE_EARLY ||
+        state == pjsip_inv_state.PJSIP_INV_STATE_CONNECTING) {
+      _emitCallState(
+        SipCallState(
+          state: "Вызываю...",
+          statusCode: state.value,
+          remoteNumber: _lastCallState.remoteNumber,
+        ),
       );
       _activeCallId = callId;
-    } else if (state.value == 5) {
-      _callStateStream.add(
-        SipCallState(state: "Разговор", statusCode: state.value),
+    } else if (state.value == pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED) {
+      _emitCallState(
+        SipCallState(
+          state: "Разговор",
+          statusCode: state.value,
+          remoteNumber: _lastCallState.remoteNumber,
+        ),
       );
       _activeCallId = callId;
-    } else if (state.value == 6) {
-      _callStateStream.add(
-        SipCallState(state: "Завершен", statusCode: state.value),
+    } else if (state == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED) {
+      _emitCallState(
+        SipCallState(
+          state: "Завершен",
+          statusCode: state.value,
+          remoteNumber: _lastCallState.remoteNumber,
+        ),
       );
       _activeCallId = -1; // Сбрасываем ID
     }
@@ -145,7 +162,12 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
     print(
       "[⚠️ PJSIP Call] Не удалось получить инфо для ID: $callId. Вероятно, вызов завершен АТС.",
     );
-    _callStateStream.add(SipCallState(state: "Завершен"));
+    _emitCallState(
+      SipCallState(
+        state: "Завершен",
+        remoteNumber: _lastCallState.remoteNumber,
+      ),
+    );
     _activeCallId = -1;
   }
   calloc.free(callInfo);
@@ -154,13 +176,8 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
 // Тип второго аргумента вместо ffi.Pointer<pjsip_reg_info> info
 // делаем ffi.Pointer<ffi.Void>
 void dartOnRegState(int accId, ffi.Pointer<ffi.Void> info) {
-  final global = _pjsipGlobal;
-  if (global == null) {
-    print("[⚠️ PJSIP Reg] Биндинги PJSIP не инициализированы, пропускаем.");
-    return;
-  }
   // Проверяем аккаунт
-  final accIsValid = global.pjsua_acc_is_valid(accId);
+  final accIsValid = _pjsipGlobal.pjsua_acc_is_valid(accId);
   if (accIsValid == 1) {
     print("[🌐 PJSIP] Аккаунт корректный!");
     _regStatusStream.add(0);
@@ -173,7 +190,7 @@ void dartOnRegState(int accId, ffi.Pointer<ffi.Void> info) {
   final accInfo = calloc<pjsua_acc_info>();
   // Если не вызывать _pjsipGlobal.pjsua_acc_get_info, то accInfo.ref.statusAsInt будет 0
   // вызов pjsua_acc_get_info перед чтением полей обязателен — именно он наполняет Dart-структуру
-  final status = global.pjsua_acc_get_info(accId, accInfo);
+  final status = _pjsipGlobal.pjsua_acc_get_info(accId, accInfo);
   final statusCode = accInfo.ref.statusAsInt;
   final statusCodeStr = accInfo.ref.status_text.ptr$1
       .cast<Utf8>()
@@ -199,20 +216,32 @@ void dartOnIncomingCall(
   int callId,
   ffi.Pointer<pjsip_rx_data> rdata,
 ) {
-  final global = _pjsipGlobal;
-  if (global == null) {
-    print(
-      "[⚠️ PJSIP Callback] Биндинги PJSIP не инициализированы, пропускаем входящий вызов.",
-    );
+  if (_activeCallId != -1 && _activeCallId != callId) {
+    // Busy here если уже в звонке
+    _pjsipGlobal.pjsua_call_hangup(callId, 486, ffi.nullptr, ffi.nullptr);
     return;
   }
-  // 1. Сохраняем ID прилетевшего звонка в глобальную переменную
+  // Сохраняем ID прилетевшего звонка в глобальную переменную
   _activeCallId = callId;
-  print(
-    "[🔔 PJSIP Callback] Обнаружен входящий вызов! ID звонка: $_activeCallId",
-  );
-  // 2. Отправляем статус "180 Ringing" на АТС, чтобы у звонящего в трубке пошли правильные гудки
-  final status = global.pjsua_call_answer(
+  String caller = 'Неизвестный номер';
+  // Получаем информацию о звонящем
+  final callInfo = calloc<pjsua_call_info>();
+  if (_pjsipGlobal.pjsua_call_get_info(callId, callInfo) == 0) {
+    final remoteStr = callInfo.ref.remote_info;
+    if (remoteStr.ptr$1 != ffi.nullptr && remoteStr.slen > 0) {
+      final rawUri = remoteStr.ptr$1.cast<Utf8>().toDartString(
+        length: remoteStr.slen,
+      );
+      final match = RegExp(r'sip:(.*?)@').firstMatch(rawUri);
+      caller = match?.group(1) ?? rawUri;
+    }
+  }
+  calloc.free(callInfo);
+
+  print("[🔔 PJSIP Callback] Входящий вызов $caller (ID: $_activeCallId)");
+
+  // Отправляем "180 Ringing" на АТС, чтобы у звонящего пошли гудки
+  final status = _pjsipGlobal.pjsua_call_answer(
     _activeCallId,
     180,
     ffi.nullptr,
@@ -224,17 +253,26 @@ void dartOnIncomingCall(
     print("[❌] Ошибка отправки 180 Ringing: $status");
   }
 
-  // 3. Отправляем событие во Flutter UI, чтобы вывелась карточка вызова
-  _callStateStream.add(
-    SipCallState(state: "Входящий вызов...", statusCode: 180),
+  // Отправляем событие во Flutter UI, чтобы вывелась карточка вызова
+  _emitCallState(
+    SipCallState(
+      state: "Входящий вызов...",
+      statusCode: 180,
+      remoteNumber: caller,
+    ),
   );
 }
 
 class SipCallState {
   final String state; // "Вызываю...", "Разговор", "Завершен" и т.д.
   final int statusCode; // SIP-код (например: 200, 486, 404, 603)
+  final String remoteNumber; // Номер собеседника
 
-  SipCallState({required this.state, this.statusCode = 0});
+  SipCallState({
+    required this.state,
+    this.statusCode = 0,
+    this.remoteNumber = '',
+  });
 
   String getReason() {
     switch (statusCode) {
@@ -277,38 +315,23 @@ class SipService {
 
   // Метод для чистого закрытия PJSIP при выходе из приложения
   void terminate() {
-    final global = _pjsipGlobal;
-    if (global == null) {
-      print("[ℹ️ PJSIP] Ядро не инициализировано, terminate() пропускаем.");
-      return;
+    if (_accId != -1) {
+      print("[🔄 PJSIP] Удаляем аккаунт перед выходом...");
+      _pjsipGlobal.pjsua_acc_del(_accId);
+      _accId = -1;
     }
-    try {
-      if (_accId != -1) {
-        print("[🔄 PJSIP] Удаляем аккаунт перед выходом...");
-        global.pjsua_acc_del(_accId);
-        _accId = -1;
-      }
-      print("[🛑 PJSIP] Завершаем работу ядра и освобождаем память...");
-      // pjsua_destroy() корректно выгрузит все модули и закроет UDP сокеты
-      global.pjsua_destroy();
-      _pjsipGlobal = null;
-      _isInitialized = false;
-      print("[👋 PJSIP] Библиотека успешно остановлена.");
-    } catch (e) {
-      print("[❌ PJSIP] Ошибка при завершении ядра: $e");
-    }
+    print("[🛑 PJSIP] Завершаем работу ядра и освобождаем память...");
+    // pjsua_destroy() корректно выгрузит все модули и закроет UDP сокеты
+    _pjsipGlobal.pjsua_destroy();
+    _isInitialized = false;
+    print("[👋 PJSIP] Библиотека успешно остановлена.");
   }
 
   // МЕТОД ДЛЯ АКТИВНОГО РАЗРЕГИСТРИРОВАНИЯ ПРИ НАЖАТИИ LOGOUT
   void logout() {
-    final global = _pjsipGlobal;
-    if (global == null) {
-      print("[ℹ️ PJSIP] Ядро не инициализировано, logout() пропускаем.");
-      return;
-    }
     if (_accId != -1) {
       print("[🔄 PJSIP] Удаляем аккаунт из АТС (Логаут)...");
-      global.pjsua_acc_del(_accId);
+      _pjsipGlobal.pjsua_acc_del(_accId);
       _accId = -1;
     }
   }
@@ -321,21 +344,15 @@ class SipService {
       _regStatusStream.add(0);
       return;
     }
-    PjsipBindings bindings;
-    try {
-      // 1. Загружаем dylib
-      final exePath = Platform.resolvedExecutable;
-      final contentsDir = File(exePath).parent.parent.path;
-      final libPath = '$contentsDir/Frameworks/libpjsua2.dylib';
-      final dylib = ffi.DynamicLibrary.open(libPath);
-      // 2. Инициализируем наш сгенерированный класс
-      bindings = PjsipBindings(dylib);
-    } catch (e) {
-      print("[❌] Не удалось загрузить библиотеку PJSIP: $e");
-      return;
-    }
+    // 1. Загружаем dylib
+    final exePath = Platform.resolvedExecutable;
+    final contentsDir = File(exePath).parent.parent.path;
+    final libPath = '$contentsDir/Frameworks/libpjsua2.dylib';
+    final dylib = ffi.DynamicLibrary.open(libPath);
+    // 2. Инициализируем наш сгенерированный класс
+    _pjsipGlobal = PjsipBindings(dylib);
     // 3. Создаем ядро PJSIP через нативную функцию
-    final status = bindings.pjsua_create();
+    final status = _pjsipGlobal.pjsua_create();
     if (status == 0) {
       // 0 = PJ_SUCCESS
       print("[✅] Ядро PJSIP успешно создано через Dart биндинги!");
@@ -343,18 +360,14 @@ class SipService {
       print("[❌] Ошибка создания PJSIP: $status");
       return;
     }
-    // Биндинги создали, но ядро еще не запустили — держим локально
-    // и публикуем глобально только после успешного старта, чтобы колбэки
-    // никогда не увидели полуинициализированное состояние.
-    final global = bindings;
     // Выделяем память под конфиги
     final uaCfg = calloc<pjsua_config>();
     final logCfg = calloc<pjsua_logging_config>();
     final mediaCfg = calloc<pjsua_media_config>();
-    global.pjsua_config_default(uaCfg);
-    global.pjsua_logging_config_default(logCfg);
-    global.pjsua_media_config_default(mediaCfg);
-    logCfg.ref.level = 2; // Умеренный уровень логов
+    _pjsipGlobal.pjsua_config_default(uaCfg);
+    _pjsipGlobal.pjsua_logging_config_default(logCfg);
+    _pjsipGlobal.pjsua_media_config_default(mediaCfg);
+    logCfg.ref.level = 5; // 2 умеренный
 
     // =========================================================================
     // ВСТРАИВАЕМ НАШ КОЛБЭК В КОНФИГУРАЦИЮ PJSIP
@@ -396,28 +409,30 @@ class SipService {
     mediaCfg.ref.max_media_ports = 32;
 
     // Инициализируем и запускаем стек
-    global.pjsua_init(uaCfg, logCfg, mediaCfg);
+    final int initStatus = _pjsipGlobal.pjsua_init(uaCfg, logCfg, mediaCfg);
+    if (initStatus != 0) {
+      print("[❌ PJSIP] Ошибка выполнения pjsua_init: $initStatus");
+      return;
+    }
 
     final transportCfg = calloc<pjsua_transport_config>();
-    global.pjsua_transport_config_default(transportCfg);
+    _pjsipGlobal.pjsua_transport_config_default(transportCfg);
     transportCfg.ref.port = 5060;
 
     final transportIdPtr = calloc<ffi.Int32>();
     // Метод .cast() превратит указатель в нужный тип
-    global.pjsua_transport_create(
+    _pjsipGlobal.pjsua_transport_create(
       pjsip_transport_type_e.PJSIP_TRANSPORT_UDP,
       transportCfg,
       transportIdPtr.cast(),
     );
 
-    global.pjsua_start();
+    _pjsipGlobal.pjsua_start();
     print("[🚀] PJSIP запущен с поддержкой входящих вызовов!");
-    // Публикуем глобальные биндинги только после успешного старта ядра
-    _pjsipGlobal = global;
     _isInitialized = true;
 
     // 📹 ПРОВЕРКА ВИДЕО-УСТРОЙСТВ ПОСЛЕ СТАРТА
-    final int vidDevCount = global.pjmedia_vid_dev_count();
+    final int vidDevCount = _pjsipGlobal.pjmedia_vid_dev_count();
     print(
       "[📹 PJSIP Video Check] Найдено видео-устройств в системе: $vidDevCount",
     );
@@ -438,7 +453,7 @@ class SipService {
     codecCountPtr.value = maxCodecs;
 
     // Перечисляем видео-кодеки
-    final int codecStatus = global.pjsua_vid_enum_codecs(
+    final int codecStatus = _pjsipGlobal.pjsua_vid_enum_codecs(
       codecInfoArray,
       codecCountPtr.cast(),
     );
@@ -487,11 +502,6 @@ class SipService {
   }
 
   void registerAccount(String server, String user, String password) {
-    final global = _pjsipGlobal;
-    if (global == null) {
-      print("[❌ PJSIP] Ядро не инициализировано, регистрация невозможна.");
-      return;
-    }
     // ЕСЛИ АККАУНТ УЖЕ БЫЛ СОЗДАН РАНЕЕ — УДАЛЯЕМ ЕГО ИЗ PJSIP
     // Если создать аккаунтов больше чем слотов, будет ошибка
     // Assertion failed: (pjsua_var.acc_cnt < (sizeof(pjsua_var.acc)/sizeof(pjsua_var.acc[0]))), function pjsua_acc_add, file pjsua_acc.c, line 548.
@@ -499,7 +509,7 @@ class SipService {
       print(
         "[🔄 PJSIP] Удаляем старую конфигурацию аккаунта ID: $_accId перед перезапуском...",
       );
-      global.pjsua_acc_del(_accId);
+      _pjsipGlobal.pjsua_acc_del(_accId);
       _accId = -1; // Сбрасываем ID
     }
 
@@ -507,7 +517,7 @@ class SipService {
     final List<ffi.Pointer> stringsTracker = [];
     try {
       final accCfg = calloc<pjsua_acc_config>();
-      global.pjsua_acc_config_default(accCfg);
+      _pjsipGlobal.pjsua_acc_config_default(accCfg);
 
       // Создаем временные строки в памяти C
       final idStr = _createPjsipString("sip:$user@$server", stringsTracker);
@@ -541,7 +551,7 @@ class SipService {
       // Можно добавлять ограниченное кол-во аккаунтов (например, 4)
       // Если закончатся слоты будет
       // Assertion failed: (pjsua_var.acc_cnt < (sizeof(pjsua_var.acc)/sizeof(pjsua_var.acc[0]))), function pjsua_acc_add, file pjsua_acc.c, line 548.
-      final status = global.pjsua_acc_add(accCfg, 1, accIdPtr.cast());
+      final status = _pjsipGlobal.pjsua_acc_add(accCfg, 1, accIdPtr.cast());
 
       if (status == 0) {
         _accId = accIdPtr.value;
@@ -565,8 +575,7 @@ class SipService {
 
   // Метод совершения исходящего звонка
   void makeCall(String number, String server) {
-    final global = _pjsipGlobal;
-    if (global == null || _accId == -1) {
+    if (_accId == -1) {
       print(
         "[❌] Ошибка: Невозможно совершить звонок, аккаунт не зарегистрирован.",
       );
@@ -577,12 +586,13 @@ class SipService {
     try {
       // Формируем целевой SIP URI: sip:102@192.168.1.100
       final targetUri = "sip:$number@$server";
+      //final targetUri = "sip:9196@minio02.prod.infra.kvint.io";
       final pjStr = _createPjsipString(targetUri, stringsTracker);
       final callIdPtr = calloc<ffi.Int32>();
 
       // Создаем структуру настроек вызова
       final callSetting = calloc<pjsua_call_setting>();
-      global.pjsua_call_setting_default(callSetting);
+      _pjsipGlobal.pjsua_call_setting_default(callSetting);
       // Явно указываем, что в звонке должен быть только 1 поток
       // Из-за m=text 4002 RTP/AVP 100 98
       // для ДСИ валится звонок с ошибкой 486 Busy here
@@ -595,12 +605,16 @@ class SipService {
       // По умолчанию там PJSUA_CALL_INCLUDE_DISABLED_MEDIA, меняем флаг на 0
       callSetting.ref.flag = 0;
       print("[📞 PJSIP] Инициируем вызов на: $targetUri ...");
-      _callStateStream.add(
-        SipCallState(state: "Вызываю...", statusCode: 180),
+      _emitCallState(
+        SipCallState(
+          state: "Вызываю...",
+          statusCode: 180,
+          remoteNumber: number,
+        ),
       ); // Сразу выставляем статус старта
 
       // Передаем заполненную структуру msgData четвертым аргументом (вместо ffi.nullptr)
-      final status = global.pjsua_call_make_call(
+      final status = _pjsipGlobal.pjsua_call_make_call(
         _accId,
         pjStr,
         callSetting, // настройки вызова по умолчанию
@@ -620,6 +634,7 @@ class SipService {
       // Чистим память
       calloc.free(pjStr);
       calloc.free(callIdPtr);
+      calloc.free(callSetting);
     } finally {
       // В САМОМ КОНЦЕ, когда pjsua_acc_add уже отработал,
       // мы удаляем массивы символов, которые насоздавал toNativeUtf8()
@@ -632,11 +647,10 @@ class SipService {
 
   // Получение данных по аккаунту
   Map<String, String> get account {
-    final global = _pjsipGlobal;
-    if (global == null || _accId == -1) return {};
+    if (_accId == -1) return {};
     final Map<String, String> result = {};
     final accInfo = calloc<pjsua_acc_info>();
-    final status = global.pjsua_acc_get_info(_accId, accInfo);
+    final status = _pjsipGlobal.pjsua_acc_get_info(_accId, accInfo);
     if (status == 0) {
       // Извлекаем reg_uri, который мы туда записывали: "sip:192.168.1.100"
       final pjStr = accInfo.ref.acc_uri;
@@ -661,16 +675,15 @@ class SipService {
 
   // МЕТОД ДЛЯ СБРОСА/ОТМЕНЫ АКТИВНОГО ЗВONKA
   void hangup() {
-    final global = _pjsipGlobal;
-    if (global == null || _activeCallId == -1) {
-      print("[ℹ️] Нет активного звonка для сброса.");
+    if (_activeCallId == -1) {
+      print("[ℹ️] Нет активного звонка для сброса.");
       return;
     }
     print("[📴 PJSIP] Сбрасываем звонок ID: $_activeCallId ...");
-    if (global.pjsua_call_is_active(_activeCallId) == 1) {
+    if (_pjsipGlobal.pjsua_call_is_active(_activeCallId) == 1) {
       // Функция pjsua_call_hangup принимает ID звонка, код ответа (обычно 0 для сброса)
       // и опциональные текстовые заголовки.
-      final status = global.pjsua_call_hangup(
+      final status = _pjsipGlobal.pjsua_call_hangup(
         _activeCallId,
         0,
         ffi.nullptr,
@@ -683,28 +696,43 @@ class SipService {
       }
     }
     _activeCallId = -1;
-    _callStateStream.add(SipCallState(state: "Завершен"));
+    _emitCallState(SipCallState(state: "Завершен"));
   }
 
   // ДОБАВЛЯЕМ МЕТОД ДЛЯ ПРИНЯТИЯ ВХОДЯЩЕГО ЗВОНКА
-  void answer() {
-    final global = _pjsipGlobal;
-    if (global == null || _activeCallId == -1) {
+  void answer({bool withVideo = true}) {
+    if (_activeCallId == -1) {
       print("[ℹ️ PJSIP] Нет активного вызова для ответа.");
       return;
     }
     print("[📞 PJSIP] Поднимаем трубку для звонка ID: $_activeCallId ...");
+    final callSettings = calloc<pjsua_call_setting>();
+    _pjsipGlobal.pjsua_call_setting_default(callSettings);
+    callSettings.ref.aud_cnt = 1;
+    callSettings.ref.vid_cnt = withVideo ? 1 : 0;
+    callSettings.ref.txt_cnt = 0;
+    callSettings.ref.flag = 0;
+
     // Отправляем SIP-код "200 OK" (поднятие трубки) на АТС
     // Третий и четвертый аргументы — настройки вызова и кастомные заголовки (нам не нужны)
-    final status = global.pjsua_call_answer(
+    final status = _pjsipGlobal.pjsua_call_answer2(
       _activeCallId,
+      callSettings,
       200,
       ffi.nullptr,
       ffi.nullptr,
     );
+    calloc.free(callSettings);
+
     if (status == 0) {
-      print("[✅ PJSIP] Сигнал поднятия трубки (200 OK) отправлен.");
-      _callStateStream.add(SipCallState(state: "Разговор", statusCode: 200));
+      print("[✅ PJSIP] Звонок принят (200 OK)");
+      _emitCallState(
+        SipCallState(
+          state: "Разговор",
+          statusCode: 200,
+          remoteNumber: _lastCallState.remoteNumber,
+        ),
+      );
     } else {
       print("[❌ PJSIP] Ошибка поднятия трубки. Код: $status");
     }
