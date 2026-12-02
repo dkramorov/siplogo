@@ -56,65 +56,68 @@ void dartOnCallMediaState(int callId) {
       print("[⚠️ PJSIP Media] Звонок активен, но аудио-слот еще не выделен.");
     }
 
+    // Не надо везде "Билли заряжай" делать на камеру, если звонок без нее
+    bool hasActiveVideo = false;
+    final int mediaCnt = callInfo.ref.media_cnt;
+    for (int i = 0; i < mediaCnt; i++) {
+      final media = callInfo.ref.media[i];
+      if (media.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
+          media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
+        hasActiveVideo = true;
+        break;
+      }
+    }
+
     // АКТИВАЦИЯ И ВЫВОД ВИДЕО-ОКНА SDL2
     // Запрашиваем у PJSIP индекс видео-окна, которое закрепилось за этим звонком
     final int videoWinId = _pjsipGlobal.pjsua_call_get_vid_win(callId);
 
-    if (videoWinId != -1) {
+    if (hasActiveVideo && videoWinId != -1) {
       print(
-        "[📹 PJSIP Video] Обнаружено активное видео-окно ID: $videoWinId."
-        "Активируем рендеринг SDL2...",
+        "[📹 PJSIP Video] Видео согласовано! Окно ID: $videoWinId. Активируем SDL2...",
       );
-      // Не надо везде "Билли заряжай" делать на камеру, если звонок без нее
-      bool hasActiveVideo = false;
-      final int mediaCnt = callInfo.ref.media_cnt;
-      for (int i = 0; i < mediaCnt; i++) {
-        final media = callInfo.ref.media[i];
-        if (media.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
-            media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
-          hasActiveVideo = true;
-          break;
-        }
-      }
+      // открываем SDL2 окно на экране (1 = TRUE)
+      final int winStatus = _pjsipGlobal.pjsua_vid_win_set_show(videoWinId, 1);
+      if (winStatus == 0) {
+        print("[✅ PJSIP Video] Окно SDL2 выведено!");
 
-      if (hasActiveVideo && videoWinId != -1) {
-        print(
-          "[📹 PJSIP Video] Видео согласовано! Окно ID: $videoWinId. Активируем SDL2...",
-        );
-        // открываем SDL2 окно на экране (1 = TRUE)
-        final int winStatus = _pjsipGlobal.pjsua_vid_win_set_show(
-          videoWinId,
-          1,
-        );
-        if (winStatus == 0) {
-          print("[✅ PJSIP Video] Окно SDL2 выведено!");
-
-          // 🚨 РАЗБЛОКИРУЕМ ОТПРАВКУ ВИДЕО С КАМЕРЫ (Снимаем с паузы)
-          // Аргументы: call_id, индекс видеопотока (обычно 0), операция (1 = PJSUA_CALL_VID_STRM_START)
-          final int vidStreamStatus = _pjsipGlobal.pjsua_call_set_vid_strm(
-            callId,
-            pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_START_TRANSMIT,
-            ffi.nullptr,
-          );
-
-          if (vidStreamStatus == 0) {
-            print("[🚀 PJSIP Video] Трансляция локальной камеры заряжена!");
-          }
-        }
-      } else {
-        // Тушим камеру кыбеням раз без нее
-        if (videoWinId != -1) {
-          _pjsipGlobal.pjsua_vid_win_set_show(videoWinId, 0);
-        }
-        _pjsipGlobal.pjsua_call_set_vid_strm(
+        // 🚨 РАЗБЛОКИРУЕМ ОТПРАВКУ ВИДЕО С КАМЕРЫ (Снимаем с паузы)
+        // Аргументы: call_id, индекс видеопотока (обычно 0), операция (1 = PJSUA_CALL_VID_STRM_START)
+        final int vidStreamStatus = _pjsipGlobal.pjsua_call_set_vid_strm(
           callId,
-          pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_STOP_TRANSMIT,
+          pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_START_TRANSMIT,
           ffi.nullptr,
         );
-        print(
-          "[ℹ️ PJSIP Video] Аудиозвонок (удаленная сторона без видео). Камера погашена.",
-        );
+
+        if (vidStreamStatus == 0) {
+          print("[🚀 PJSIP Video] Трансляция локальной камеры заряжена!");
+        }
+        // Состояние для кнопки видео
+        if (_lastCallState.state == "Разговор" &&
+            _lastCallState.isVideoEnabled != hasActiveVideo) {
+          _emitCallState(
+            SipCallState(
+              state: _lastCallState.state,
+              statusCode: _lastCallState.statusCode,
+              remoteNumber: _lastCallState.remoteNumber,
+              isVideoEnabled: hasActiveVideo,
+            ),
+          );
+        }
       }
+    } else {
+      // Тушим камеру кыбеням раз без нее
+      if (videoWinId != -1) {
+        _pjsipGlobal.pjsua_vid_win_set_show(videoWinId, 0);
+      }
+      _pjsipGlobal.pjsua_call_set_vid_strm(
+        callId,
+        pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_STOP_TRANSMIT,
+        ffi.nullptr,
+      );
+      print(
+        "[ℹ️ PJSIP Video] Аудиозвонок (удаленная сторона без видео). Камера погашена.",
+      );
     }
   }
   // Освобождаем выделенную память
@@ -139,6 +142,7 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
           state: "Входящий вызов...",
           statusCode: state.value,
           remoteNumber: _lastCallState.remoteNumber,
+          isVideoEnabled: _lastCallState.isVideoEnabled,
         ),
       );
       _activeCallId = callId;
@@ -150,6 +154,7 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
           state: "Вызываю...",
           statusCode: state.value,
           remoteNumber: _lastCallState.remoteNumber,
+          isVideoEnabled: _lastCallState.isVideoEnabled,
         ),
       );
       _activeCallId = callId;
@@ -159,6 +164,7 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
           state: "Разговор",
           statusCode: state.value,
           remoteNumber: _lastCallState.remoteNumber,
+          isVideoEnabled: _lastCallState.isVideoEnabled,
         ),
       );
       _activeCallId = callId;
@@ -168,6 +174,7 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
           state: "Завершен",
           statusCode: state.value,
           remoteNumber: _lastCallState.remoteNumber,
+          isVideoEnabled: _lastCallState.isVideoEnabled,
         ),
       );
       _activeCallId = -1; // Сбрасываем ID
@@ -181,6 +188,7 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
       SipCallState(
         state: "Завершен",
         remoteNumber: _lastCallState.remoteNumber,
+        isVideoEnabled: _lastCallState.isVideoEnabled,
       ),
     );
     _activeCallId = -1;
@@ -282,11 +290,13 @@ class SipCallState {
   final String state; // "Вызываю...", "Разговор", "Завершен" и т.д.
   final int statusCode; // SIP-код (например: 200, 486, 404, 603)
   final String remoteNumber; // Номер собеседника
+  final bool isVideoEnabled; // Тумлер для видео
 
   SipCallState({
     required this.state,
     this.statusCode = 0,
     this.remoteNumber = '',
+    this.isVideoEnabled = false,
   });
 
   String getReason() {
@@ -612,7 +622,8 @@ class SipService {
       // Из-за m=text 4002 RTP/AVP 100 98
       // для ДСИ валится звонок с ошибкой 486 Busy here
       callSetting.ref.aud_cnt = 1;
-      callSetting.ref.vid_cnt = 1;
+      callSetting.ref.vid_cnt =
+          0; // По умолчанию, стартуем без видео, re-INVITE в помощь
 
       // Поле txt_cnt отвечает за Real-Time Text. Выставляем в 0.
       callSetting.ref.txt_cnt = 0;
@@ -750,6 +761,36 @@ class SipService {
       );
     } else {
       print("[❌ PJSIP] Ошибка поднятия трубки. Код: $status");
+    }
+  }
+
+  // ПЕРЕКЛЮЧЕНИЕ ВИДЕО ВО ВРЕМЯ РАЗГОВОРА (SIP re-INVITE)
+  void toggleVideo(bool enable) {
+    if (_activeCallId == -1) return;
+    final op = enable
+        ? pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_ADD
+        : pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_REMOVE;
+    print("[📹 PJSIP] Запрос на ${enable ? 'включение' : 'выключение'} видео...");
+
+    final status = _pjsipGlobal.pjsua_call_set_vid_strm(
+      _activeCallId,
+      op,
+      ffi.nullptr,
+    );
+
+    if (status == 0) {
+      // Включаем видос, если собеседник отклонит видео,
+      // dartOnCallMediaState сам вернет флаг в false.
+      _emitCallState(
+        SipCallState(
+          state: _lastCallState.state,
+          statusCode: _lastCallState.statusCode,
+          remoteNumber: _lastCallState.remoteNumber,
+          isVideoEnabled: enable,
+        ),
+      );
+    } else {
+      print("[❌ PJSIP] Не удалось изменить видеопоток, код: $status");
     }
   }
 }
