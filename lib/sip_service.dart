@@ -432,6 +432,13 @@ class SipService {
 
     // Задаем лимиты медиа-портов
     mediaCfg.ref.max_media_ports = 32;
+    // если на PCMU согласуется, то двойной ресемплинг 48->8 будет треск давать
+    //mediaCfg.ref.clock_rate = 48000;      // Работаем на частоте 48 кГц
+    //mediaCfg.ref.snd_clock_rate = 48000;  // Частота звуковой карты
+    // Параметры качества звука
+    mediaCfg.ref.quality = 10;            // Максимальное качество ресемплинга (от 1 до 10, по умолчанию 4)
+    mediaCfg.ref.ec_tail_len = 200;       // Длина хвоста эхоподавления (200 мс)
+    mediaCfg.ref.no_vad = 1;              // Отключаем VAD, чтобы не «съедало» начала и концы фраз
 
     // Инициализируем и запускаем стек
     final int initStatus = _pjsipGlobal.pjsua_init(uaCfg, logCfg, mediaCfg);
@@ -455,6 +462,7 @@ class SipService {
     _pjsipGlobal.pjsua_start();
     print("[🚀] PJSIP запущен с поддержкой входящих вызовов!");
     _isInitialized = true;
+    _configureAudioCodecs();
 
     // 📹 ПРОВЕРКА ВИДЕО-УСТРОЙСТВ ПОСЛЕ СТАРТА
     final int vidDevCount = _pjsipGlobal.pjmedia_vid_dev_count();
@@ -792,5 +800,61 @@ class SipService {
     } else {
       print("[❌ PJSIP] Не удалось изменить видеопоток, код: $status");
     }
+  }
+
+  void _configureAudioCodecs() {
+    /* Поднимаем повыше кодеки чем PCMU 8000 Гц
+       для более высокого качества связи, ибо без этого
+       будет такая картина, а хотелось бы через OPUS/G722
+uuid_dump 857c7ee2-4c66-402b-84d3-0a9be88bad5b
+...
+Channel-Read-Codec-Name: PCMU
+Channel-Read-Codec-Rate: 8000
+Channel-Write-Codec-Name: PCMU
+Channel-Write-Codec-Rate: 8000
+variable_rtp_use_codec_string: OPUS,G722,PCMU,PCMA,H264,VP8
+    */
+    final maxCodecs = 32;
+    final codecInfoArray = calloc<pjsua_codec_info>(maxCodecs);
+    final codecCountPtr = calloc<ffi.UnsignedInt>();
+    codecCountPtr.value = maxCodecs;
+
+    if (_pjsipGlobal.pjsua_enum_codecs(codecInfoArray, codecCountPtr.cast()) == 0) {
+      final count = codecCountPtr.value;
+      print("[🎵 PJSIP] Доступные аудио-кодеки ($count):");
+
+      for (int i = 0; i < count; i++) {
+        final codec = codecInfoArray[i];
+        final String codecId = codec.codec_id.ptr$1.cast<Utf8>().toDartString(
+          length: codec.codec_id.slen,
+        );
+        print("    -> $codecId (приоритет: ${codec.priority})");
+
+        final List<ffi.Pointer> tracker = [];
+        final codecIdPjStr = _createPjsipString(codecId, tracker);
+
+        // Выставляем высший приоритет для HD-кодеков
+        if (codecId.toLowerCase().contains('opus')) {
+          _pjsipGlobal.pjsua_codec_set_priority(codecIdPjStr, 255);
+        } else if (codecId.toLowerCase().contains('g722')) {
+          _pjsipGlobal.pjsua_codec_set_priority(codecIdPjStr, 250);
+        } else if (codecId.toLowerCase().contains('pcmu') ||
+            codecId.toLowerCase().contains('pcma')) {
+          // Оставляем как запасной вариант
+          _pjsipGlobal.pjsua_codec_set_priority(codecIdPjStr, 130);
+        } else {
+          // Отключаем старые мыльные кодеки (speex, gsm, ilbc)
+          _pjsipGlobal.pjsua_codec_set_priority(codecIdPjStr, 0);
+        }
+
+        calloc.free(codecIdPjStr);
+        for (final ptr in tracker) {
+          calloc.free(ptr);
+        }
+      }
+    }
+
+    calloc.free(codecInfoArray);
+    calloc.free(codecCountPtr);
   }
 }
