@@ -62,47 +62,62 @@ void dartOnCallMediaState(int callId) {
 
     if (videoWinId != -1) {
       print(
-        "[📹 PJSIP Video] Обнаружено активное видео-окно ID: $videoWinId. Активируем рендеринг SDL2...",
+        "[📹 PJSIP Video] Обнаружено активное видео-окно ID: $videoWinId."
+        "Активируем рендеринг SDL2...",
       );
+      // Не надо везде "Билли заряжай" делать на камеру, если звонок без нее
+      bool hasActiveVideo = false;
+      final int mediaCnt = callInfo.ref.media_cnt;
+      for (int i = 0; i < mediaCnt; i++) {
+        final media = callInfo.ref.media[i];
+        if (media.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
+            media.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
+          hasActiveVideo = true;
+          break;
+        }
+      }
 
-      // Явно командуем PJSIP и SDL2 отобразить окно на экране (1 = TRUE)
-      final int winStatus = _pjsipGlobal.pjsua_vid_win_set_show(videoWinId, 1);
-      if (winStatus == 0) {
-        print("[✅ PJSIP Video] Окно SDL2 успешно выведено на экран macOS!");
-
-        // 🚨 РАЗБЛОКИРУЕМ ОТПРАВКУ ВИДЕО С КАМЕРЫ (Снимаем с паузы)
-        // Аргументы: call_id, индекс видеопотока (обычно 0), операция (1 = PJSUA_CALL_VID_STRM_START)
-        final int vidStreamStatus = _pjsipGlobal.pjsua_call_set_vid_strm(
-          callId,
-          pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_START_TRANSMIT,
-          ffi.nullptr,
+      if (hasActiveVideo && videoWinId != -1) {
+        print(
+          "[📹 PJSIP Video] Видео согласовано! Окно ID: $videoWinId. Активируем SDL2...",
         );
+        // открываем SDL2 окно на экране (1 = TRUE)
+        final int winStatus = _pjsipGlobal.pjsua_vid_win_set_show(
+          videoWinId,
+          1,
+        );
+        if (winStatus == 0) {
+          print("[✅ PJSIP Video] Окно SDL2 выведено!");
 
-        if (vidStreamStatus == 0) {
-          print(
-            "[🚀 PJSIP Video] Сигнал на запуск трансляции локальной камеры успешно отправлен!",
+          // 🚨 РАЗБЛОКИРУЕМ ОТПРАВКУ ВИДЕО С КАМЕРЫ (Снимаем с паузы)
+          // Аргументы: call_id, индекс видеопотока (обычно 0), операция (1 = PJSUA_CALL_VID_STRM_START)
+          final int vidStreamStatus = _pjsipGlobal.pjsua_call_set_vid_strm(
+            callId,
+            pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_START_TRANSMIT,
+            ffi.nullptr,
           );
-        } else {
-          print(
-            "[❌ PJSIP Video] Не удалось запустить локальный энкодер, код: $vidStreamStatus",
-          );
+
+          if (vidStreamStatus == 0) {
+            print("[🚀 PJSIP Video] Трансляция локальной камеры заряжена!");
+          }
         }
       } else {
+        // Тушим камеру кыбеням раз без нее
+        if (videoWinId != -1) {
+          _pjsipGlobal.pjsua_vid_win_set_show(videoWinId, 0);
+        }
+        _pjsipGlobal.pjsua_call_set_vid_strm(
+          callId,
+          pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_STOP_TRANSMIT,
+          ffi.nullptr,
+        );
         print(
-          "[❌ PJSIP Video] Не удалось отобразить окно SDL2, код: $winStatus",
+          "[ℹ️ PJSIP Video] Аудиозвонок (удаленная сторона без видео). Камера погашена.",
         );
       }
-    } else {
-      print(
-        "[⚠️ PJSIP Video] Видео-окно еще не создано. Возможно, удаленная сторона ответила без видео (Audio-Only).",
-      );
     }
-  } else {
-    print(
-      "[❌ PJSIP Media] Не удалось получить информацию о звонке ID: $callId, код ошибки: $status",
-    );
   }
-  // Освобождаем выделенную память, чтобы избежать утечек
+  // Освобождаем выделенную память
   calloc.free(callInfo);
 }
 
