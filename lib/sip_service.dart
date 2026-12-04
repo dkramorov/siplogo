@@ -104,6 +104,10 @@ void dartOnCallMediaState(int callId) {
             ),
           );
         }
+      } else {
+        print(
+          "[❌ PJSIP Video] Не удалось отобразить окно SDL2, код: $winStatus",
+        );
       }
     } else {
       // Тушим камеру кыбеням раз без нее
@@ -120,7 +124,7 @@ void dartOnCallMediaState(int callId) {
       );
     }
   }
-  // Освобождаем выделенную память
+  // Освобождаем выделенную память, чтобы избежать утечек
   calloc.free(callInfo);
 }
 
@@ -148,25 +152,25 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
       _activeCallId = callId;
     } else if (state == pjsip_inv_state.PJSIP_INV_STATE_CALLING ||
         state == pjsip_inv_state.PJSIP_INV_STATE_EARLY) {
-        _emitCallState(
-         SipCallState(
-           state: "Вызываю...",
-           statusCode: state.value,
-           remoteNumber: _lastCallState.remoteNumber,
-           isVideoEnabled: _lastCallState.isVideoEnabled,
-            ),
-       );
+      _emitCallState(
+        SipCallState(
+          state: "Вызываю...",
+          statusCode: state.value,
+          remoteNumber: _lastCallState.remoteNumber,
+          isVideoEnabled: _lastCallState.isVideoEnabled,
+        ),
+      );
       _activeCallId = callId;
     } else if (state == pjsip_inv_state.PJSIP_INV_STATE_CONNECTING ||
-        state.value == pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED) {
-        _emitCallState(
-         SipCallState(
-           state: "Разговор",
-           statusCode: state.value,
-           remoteNumber: _lastCallState.remoteNumber,
-           isVideoEnabled: _lastCallState.isVideoEnabled,
-            ),
-       );
+        state == pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED) {
+      _emitCallState(
+        SipCallState(
+          state: "Разговор",
+          statusCode: state.value,
+          remoteNumber: _lastCallState.remoteNumber,
+          isVideoEnabled: _lastCallState.isVideoEnabled,
+        ),
+      );
       _activeCallId = callId;
     } else if (state == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED) {
       _emitCallState(
@@ -282,6 +286,7 @@ void dartOnIncomingCall(
       state: "Входящий вызов...",
       statusCode: 180,
       remoteNumber: caller,
+      isVideoEnabled: false,
     ),
   );
 }
@@ -433,12 +438,15 @@ class SipService {
     // Задаем лимиты медиа-портов
     mediaCfg.ref.max_media_ports = 32;
     // если на PCMU согласуется, то двойной ресемплинг 48->8 будет треск давать
-    //mediaCfg.ref.clock_rate = 48000;      // Работаем на частоте 48 кГц
-    //mediaCfg.ref.snd_clock_rate = 48000;  // Частота звуковой карты
+    //mediaCfg.ref.clock_rate = 48000;       // Работаем на частоте 48 кГц
+    //mediaCfg.ref.snd_clock_rate = 48000;   // Частота звуковой карты
     // Параметры качества звука
-    mediaCfg.ref.quality = 10;            // Максимальное качество ресемплинга (от 1 до 10, по умолчанию 4)
-    mediaCfg.ref.ec_tail_len = 200;       // Длина хвоста эхоподавления (200 мс)
-    mediaCfg.ref.no_vad = 1;              // Отключаем VAD, чтобы не «съедало» начала и концы фраз
+    mediaCfg.ref.quality = 10;
+    // Максимальное качество ресемплинга (от 1 до 10, по умолчанию 4)
+    mediaCfg.ref.ec_tail_len = 200;
+    // Длина хвоста эхоподавления (200 мс)
+    mediaCfg.ref.no_vad = 1;
+    // Отключаем VAD, чтобы не «съедало» начала и концы фраз
 
     // Инициализируем и запускаем стек
     final int initStatus = _pjsipGlobal.pjsua_init(uaCfg, logCfg, mediaCfg);
@@ -765,6 +773,7 @@ class SipService {
           state: "Разговор",
           statusCode: 200,
           remoteNumber: _lastCallState.remoteNumber,
+          isVideoEnabled: false,
         ),
       );
     } else {
@@ -804,16 +813,16 @@ class SipService {
 
   void _configureAudioCodecs() {
     /* Поднимаем повыше кодеки чем PCMU 8000 Гц
-       для более высокого качества связи, ибо без этого
-       будет такая картина, а хотелось бы через OPUS/G722
-uuid_dump 857c7ee2-4c66-402b-84d3-0a9be88bad5b
-...
-Channel-Read-Codec-Name: PCMU
-Channel-Read-Codec-Rate: 8000
-Channel-Write-Codec-Name: PCMU
-Channel-Write-Codec-Rate: 8000
-variable_rtp_use_codec_string: OPUS,G722,PCMU,PCMA,H264,VP8
-    */
+          для более высокого качества связи, ибо без этого
+          будет такая картина, а хотелось бы через OPUS/G722
+      uuid_dump 857c7ee2-4c66-402b-84d3-0a9be88bad5b
+      ...
+      Channel-Read-Codec-Name: PCMU
+      Channel-Read-Codec-Rate: 8000
+      Channel-Write-Codec-Name: PCMU
+      Channel-Write-Codec-Rate: 8000
+      variable_rtp_use_codec_string: OPUS,G722,PCMU,PCMA,H264,VP8
+         */
     final maxCodecs = 32;
     final codecInfoArray = calloc<pjsua_codec_info>(maxCodecs);
     final codecCountPtr = calloc<ffi.UnsignedInt>();
@@ -828,7 +837,7 @@ variable_rtp_use_codec_string: OPUS,G722,PCMU,PCMA,H264,VP8
         final String codecId = codec.codec_id.ptr$1.cast<Utf8>().toDartString(
           length: codec.codec_id.slen,
         );
-        print("    -> $codecId (приоритет: ${codec.priority})");
+        print("     -> $codecId (приоритет: ${codec.priority})");
 
         final List<ffi.Pointer> tracker = [];
         final codecIdPjStr = _createPjsipString(codecId, tracker);
