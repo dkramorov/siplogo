@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:siplogo/screens/register_screen.dart';
 import 'package:siplogo/sip_service.dart';
 import 'package:siplogo/utils/phone_number_manager.dart';
+import 'package:siplogo/utils/ringtone_player.dart';
 
 class DialpadScreen extends StatefulWidget {
   final SipService sipService;
@@ -28,12 +29,15 @@ class _DialpadScreenState extends State<DialpadScreen> {
   // Таймер для отсчета времени разговора
   Timer? _callTimer;
   final ValueNotifier<int> _secondsNotifier = ValueNotifier<int>(0);
+  // ПЛЕЕР ГУДКОВ ОЖИДАЮЩЕГО ВЫЗОВА
+  final RingtonePlayer _ringtonePlayer = RingtonePlayer();
 
   @override
   void initState() {
     super.initState();
     account = widget.sipService.account;
     if (currentCallState.state == "Входящий вызов...") {
+      _ringtonePlayer.start();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _showCallDialog(context);
       });
@@ -43,14 +47,19 @@ class _DialpadScreenState extends State<DialpadScreen> {
       if (!mounted) return;
       switch (s.state) {
         case var st when st == "Вызываю..." || st == "Входящий вызов...":
+          if (st == "Входящий вызов...") {
+            _ringtonePlayer.start();
+          }
           _showCallDialog(context);
         case "Разговор":
+          _ringtonePlayer.stop();
           _secondsNotifier.value = 0;
           _callTimer?.cancel();
           _callTimer = Timer.periodic(const Duration(seconds: 1), (_) {
             _secondsNotifier.value += 1;
           });
         case "Завершен":
+          _ringtonePlayer.stop();
           _callTimer?.cancel();
           _callTimer = null;
           _secondsNotifier.value = 0;
@@ -68,6 +77,7 @@ class _DialpadScreenState extends State<DialpadScreen> {
     _callTimer?.cancel();
     _secondsNotifier.dispose();
     _callStatusSubscription?.cancel();
+    _ringtonePlayer.stop();
     _focusNode.dispose();
     super.dispose();
   }
