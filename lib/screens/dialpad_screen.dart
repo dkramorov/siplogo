@@ -25,6 +25,9 @@ class _DialpadScreenState extends State<DialpadScreen> {
   final FocusNode _focusNode = FocusNode();
   // ДОБАВЛЯЕМ ФЛАГ БЛОКИРОВКИ ПОВТОРНЫХ ЗВОНКОВ
   bool _isCallingInProgress = false;
+  // Таймер для отсчета времени разговора
+  Timer? _callTimer;
+  final ValueNotifier<int> _secondsNotifier = ValueNotifier<int>(0);
 
   @override
   void initState() {
@@ -35,17 +38,23 @@ class _DialpadScreenState extends State<DialpadScreen> {
         if (mounted) _showCallDialog(context);
       });
     }
-    // СЛУШАЕМ СТАТУС ЗВОНКА. Если пошел вызов — открываем карточку управления звонком
-    _callStatusSubscription = sipCallStateStream.listen((callStatus) {
-      // ПРОВЕРЯЕМ, ЧТО ВИДЖЕТ СУЩЕСТВУЕТ В ДЕРЕВЕ
+    // СЛУШАЕМ СТАТУС ЗВОНКА и управляем окном/таймером в едином обработчике
+    _callStatusSubscription = sipCallStateStream.listen((s) {
       if (!mounted) return;
-      if (callStatus.state == "Вызываю..." ||
-          callStatus.state == "Входящий вызов...") {
-        _showCallDialog(context);
-      } else if (callStatus.state == "Завершен") {
-        setState(() {
-          _isCallingInProgress = false;
-        });
+      switch (s.state) {
+        case var st when st == "Вызываю..." || st == "Входящий вызов...":
+          _showCallDialog(context);
+        case "Разговор":
+          _secondsNotifier.value = 0;
+          _callTimer?.cancel();
+          _callTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+            _secondsNotifier.value += 1;
+          });
+        case "Завершен":
+          _callTimer?.cancel();
+          _callTimer = null;
+          _secondsNotifier.value = 0;
+          setState(() => _isCallingInProgress = false);
       }
     });
     // Запрашиваем фокус сразу после отрисовки первого кадра
@@ -56,9 +65,18 @@ class _DialpadScreenState extends State<DialpadScreen> {
 
   @override
   void dispose() {
+    _callTimer?.cancel();
+    _secondsNotifier.dispose();
     _callStatusSubscription?.cancel();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  // Вспомогальная функция для отрисовки строки таймера
+  String _formatDuration(int seconds) {
+    final mm = (seconds ~/ 60).toString().padLeft(2, "0");
+    final ss = (seconds % 60).toString().padLeft(2, "0");
+    return "$mm:$ss";
   }
 
   void _handleKeyEvent(KeyEvent event) {
@@ -107,9 +125,9 @@ class _DialpadScreenState extends State<DialpadScreen> {
             // Определяем заголовок
             String displayTitle;
             if (callState != null && callState.remoteNumber.isNotEmpty) {
-              displayTitle = formatPhoneNumber(callState.remoteNumber);
+              displayTitle = formatDisplayNumber(callState.remoteNumber);
             } else if (_inputNumber.isNotEmpty) {
-              displayTitle = formatPhoneNumber(_inputNumber);
+              displayTitle = formatDisplayNumber(_inputNumber);
             } else {
               displayTitle = isIncoming ? "Входящий вызов" : "Разговор";
             }
@@ -156,14 +174,26 @@ class _DialpadScreenState extends State<DialpadScreen> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  Text(
-                    stateText,
-                    style: TextStyle(
-                      fontSize: 18,
-                      color: Colors.indigo.shade100,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
+                  stateText == "Разговор"
+                      ? ValueListenableBuilder<int>(
+                          valueListenable: _secondsNotifier,
+                          builder: (context, sec, _) => Text(
+                            _formatDuration(sec),
+                            style: TextStyle(
+                              fontSize: 18,
+                              color: Colors.indigo.shade100,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        )
+                      : Text(
+                          stateText,
+                          style: TextStyle(
+                            fontSize: 18,
+                            color: Colors.white,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
                   /*
                   callState?.state == "Завершен"
                       ? Text(
@@ -187,7 +217,7 @@ class _DialpadScreenState extends State<DialpadScreen> {
                       if (stateText == "Разговор") ...[
                         IconButton(
                           icon: Icon(
-                            (callState?.isVideoEnabled ?? false)
+                            (callState?.hasVideo ?? false)
                                 ? Icons.videocam
                                 : Icons.videocam_off,
                             size: 32,
@@ -195,14 +225,14 @@ class _DialpadScreenState extends State<DialpadScreen> {
                           color: Colors.white,
                           style: IconButton.styleFrom(
                             backgroundColor:
-                                (callState?.isVideoEnabled ?? false)
+                                (callState?.hasVideo ?? false)
                                 ? Colors.blueAccent
                                 : Colors.white24,
                             padding: const EdgeInsets.all(20),
                           ),
                           onPressed: () {
                             final currentVid =
-                                callState?.isVideoEnabled ?? false;
+                                callState?.hasVideo ?? false;
                             widget.sipService.toggleVideo(!currentVid);
                           },
                         ),
