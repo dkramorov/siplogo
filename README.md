@@ -2,6 +2,7 @@
 
 Voip softphone
 
+TODO: настроить TLS-транспорт (MbedTLS) в initAndStart()
 
 # Сборка dmg
 ```
