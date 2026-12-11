@@ -180,8 +180,17 @@ cd "$SRC_DIR/pjproject-$PJSIP_VER"
 # Ставим наш dist/bin в начало PATH, чтобы pjsip нашел наш sdl2-config
 export PATH="$DIST_DIR/bin:$PATH"
 
-# Создадим пустой config_site.h, если его нет (стандартная практика для pjsip)
+# Создадим пустой config_site.h
 touch pjlib/include/pj/config_site.h
+
+# Явно включаем видео в config_site.h
+cat <<EOF > pjlib/include/pj/config_site.h
+#define PJMEDIA_HAS_VIDEO 1
+#define PJMEDIA_HAS_OPENH264_CODEC 1
+#define PJMEDIA_HAS_VPX_CODEC 1
+#define PJMEDIA_VIDEO_DEV_HAS_SDL 1
+#define PJMEDIA_VIDEO_DEV_HAS_DARWIN 1
+EOF
 
 ./configure --prefix="$DIST_DIR" \
             --disable-ffmpeg \
@@ -269,7 +278,8 @@ clang++ -dynamiclib \
   -framework CoreHaptics \
   -framework GameController \
   -framework Metal \
-  -liconv -lz -lc++ \
+  -framework MetalKit \
+  -liconv -lz \
   -o "$FW_DIR/Versions/A/PJSIP"
 
 xcodebuild -create-xcframework \
