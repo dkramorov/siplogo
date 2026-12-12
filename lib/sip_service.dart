@@ -12,6 +12,10 @@ late PjsipBindings _pjsipGlobal;
 // Глобальный ID активного звонка (-1 означает, что звонков нет)
 int _activeCallId = -1;
 
+// Флаг "микрофон выключен" и аудио-слот звонка в/conf bridge
+bool _isMuted = false;
+int _activeCallConfSlot = -1;
+
 // Поток для отправки статуса регистрации в графический интерфейс
 final StreamController<int> _regStatusStream =
     StreamController<int>.broadcast();
@@ -25,6 +29,9 @@ Stream<SipCallState> get sipCallStateStream => _callStateStream.stream;
 // Актуальное состояние звонка
 SipCallState _lastCallState = SipCallState(callId: -1, isValid: false);
 SipCallState get currentCallState => _lastCallState;
+// Активен ли звонок прямо сейчас (есть живой call_id и звонок не сброшен).
+// Используется для блокировки повторных звонков и переоткрытия экрана звонка.
+bool get isCallActive => _activeCallId != -1 && !_lastCallState.isDisconnected;
 void _emitCallState(SipCallState newState) {
   _lastCallState = newState;
   _callStateStream.add(newState);
@@ -39,11 +46,14 @@ class SipCallState {
   final bool isIncoming;
   final String remoteNumber;
   final String remoteName;
+  // Отображаемое имя из SIP-заголовка remote_info (если прислала АТС)
+  final String remoteDisplayName;
   final int lastStatusCode;
   // pjsip_status_code SIP status code
   final String lastStatusText;
   final bool hasAudio;
   final bool hasVideo;
+  final bool isMuted;
   final Duration connectDuration;
   final Duration totalDuration;
   final bool isValid;
@@ -56,10 +66,12 @@ class SipCallState {
     this.isIncoming = false,
     this.remoteNumber = '',
     this.remoteName = '',
+    this.remoteDisplayName = '',
     this.lastStatusCode = 0,
     this.lastStatusText = '',
     this.hasAudio = false,
     this.hasVideo = false,
+    this.isMuted = false,
     this.connectDuration = Duration.zero,
     this.totalDuration = Duration.zero,
   });
@@ -74,10 +86,12 @@ class SipCallState {
     bool? isIncoming,
     String? remoteNumber,
     String? remoteName,
+    String? remoteDisplayName,
     int? lastStatusCode,
     String? lastStatusText,
     bool? hasAudio,
     bool? hasVideo,
+    bool? isMuted,
     Duration? connectDuration,
     Duration? totalDuration,
     bool? isValid,
@@ -89,10 +103,12 @@ class SipCallState {
       isIncoming: isIncoming ?? this.isIncoming,
       remoteNumber: remoteNumber ?? this.remoteNumber,
       remoteName: remoteName ?? this.remoteName,
+      remoteDisplayName: remoteDisplayName ?? this.remoteDisplayName,
       lastStatusCode: lastStatusCode ?? this.lastStatusCode,
       lastStatusText: lastStatusText ?? this.lastStatusText,
       hasAudio: hasAudio ?? this.hasAudio,
       hasVideo: hasVideo ?? this.hasVideo,
+      isMuted: isMuted ?? this.isMuted,
       connectDuration: connectDuration ?? this.connectDuration,
       totalDuration: totalDuration ?? this.totalDuration,
       isValid: isValid ?? this.isValid,
@@ -151,6 +167,14 @@ String _pjStr(pj_str_t s) {
 String _extractNumber(String uri) {
   final match = RegExp(r'sip:(.*?)@').firstMatch(uri);
   return match?.group(1) ?? uri;
+}
+
+// Извлечение отображаемого имени из заголовка вида
+// '"Имя" <sip:номер@сервер>' или просто "sip:номер@сервер"
+String _extractDisplayName(String uri) {
+  final match = RegExp(r'^\s*"?([^"<]+)"?\s*<').firstMatch(uri);
+  final name = match?.group(1)?.trim() ?? '';
+  return name;
 }
 
 // Состояние звонка строкой
@@ -221,6 +245,7 @@ SipCallState callInfoOf(int callId) {
 
   final remoteNumber = _extractNumber(_pjStr(r.remote_info));
   final remoteName = _pjStr(r.remote_contact);
+  final remoteDisplayName = _extractDisplayName(_pjStr(r.remote_info));
   final lastStatusText = _pjStr(r.last_status_text);
   final connectDuration = Duration(
     seconds: r.connect_duration.sec,
@@ -241,6 +266,7 @@ SipCallState callInfoOf(int callId) {
     isIncoming: isIncoming,
     remoteNumber: remoteNumber,
     remoteName: remoteName,
+    remoteDisplayName: remoteDisplayName,
     lastStatusCode: r.last_statusAsInt,
     lastStatusText: lastStatusText,
     hasAudio: hasAudio,
@@ -262,8 +288,20 @@ void dartOnCallMediaState(int callId) {
     // 1. Аудио-коммутация
     final int callConfSlot = callInfo.ref.conf_slot;
     if (callConfSlot != -1) {
+      print(
+        "[🎧 PJSIP Media] Звонок занял аудио-слот ID: $callConfSlot. Коммутируем звук...",
+      );
+      _activeCallConfSlot = callConfSlot;
+      // Слот под номером 0 — это системный микрофон и динамик Mac по умолчанию.
+      // Соединяем: звук из АТС (звонка) -> направляем в динамики Mac
       _pjsipGlobal.pjsua_conf_connect(callConfSlot, 0);
-      _pjsipGlobal.pjsua_conf_connect(0, callConfSlot);
+      // Соединяем: звук с микрофона Mac -> направляем обратно в АТС (собеседнику)
+      if (!_isMuted) {
+        _pjsipGlobal.pjsua_conf_connect(0, callConfSlot);
+      }
+      print("[✅ PJSIP Media] Звуковой мост успешно построен в обе стороны!");
+    } else {
+      print("[⚠️ PJSIP Media] Звонок активен, но аудио-слот еще не выделен.");
     }
 
     // 2. Проверяем наличие активного видеопотока (PJSIP сам откроет/закроет окно благодаря vid_in_auto_show = 1)
@@ -315,8 +353,12 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
       _emitCallState(callInfoOf(callId).copyWith(state: "Разговор"));
       _activeCallId = callId;
     } else if (state == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED) {
-      _emitCallState(callInfoOf(callId).copyWith(state: "Завершен"));
+      _emitCallState(
+        callInfoOf(callId).copyWith(state: "Завершен", isMuted: false),
+      );
       _activeCallId = -1; // Сбрасываем ID
+      _activeCallConfSlot = -1;
+      _isMuted = false;
     }
   } else {
     // Если PJSIP не смог прочитать инфо о звонке, значит ID уже невалиден (звонок уничтожен)
@@ -727,6 +769,19 @@ class SipService {
       print(
         "[❌] Ошибка: Невозможно совершить звонок, аккаунт не зарегистрирован.",
       );
+      // Сообщаем UI о завершении, чтобы экран сбросил блокировку звонка
+      _emitCallState(
+        SipCallState(callId: -1, isValid: false, state: "Завершен"),
+      );
+      return;
+    }
+    if (number.isEmpty || server.isEmpty){
+      print(
+        "[❌] Ошибка: Невозможно совершить звонок, Строка сервера или номера пуста.",
+      );
+      _emitCallState(
+        SipCallState(callId: -1, isValid: false, state: "Завершен"),
+      );
       return;
     }
     final List<ffi.Pointer> stringsTracker = [];
@@ -739,7 +794,9 @@ class SipService {
 
       _pjsipGlobal.pjsua_call_setting_default(callSetting);
       callSetting.ref.aud_cnt = 1;
-      callSetting.ref.vid_cnt = 0;
+      callSetting.ref.vid_cnt = 0; // По умолчанию, стартуем без видео, re-INVITE в помощь
+
+      // Поле txt_cnt отвечает за Real-Time Text. Выставляем в 0.
       callSetting.ref.txt_cnt = 0;
       callSetting.ref.flag = 0;
 
@@ -771,6 +828,11 @@ class SipService {
         );
       } else {
         print("[❌ PJSIP] Ошибка инициализации звонка. Код: $status");
+        // PJSIP не смог начать звонок — сообщаем UI о завершении,
+        // чтобы экраны сбросили блокировку
+        _emitCallState(
+          SipCallState(callId: -1, isValid: false, state: "Завершен"),
+        );
       }
     } finally {
       calloc.free(callIdPtr);
@@ -828,7 +890,37 @@ class SipService {
       }
     }
     _activeCallId = -1;
+    _activeCallConfSlot = -1;
+    _isMuted = false;
     _emitCallState(SipCallState(callId: -1, isValid: false, state: "Завершен"));
+  }
+
+  // ВЫКЛ/ВКЛ МИКРОФОНА ВО ВРЕМЯ РАЗГОВОРА
+  // Отключаем направление микрофон -> звонок (0 = системный вход).
+  // Собеседник перестает слышать нас, но мы продолжаем слышать его.
+  void toggleMute() {
+    if (_activeCallId == -1) return;
+    final callInfo = calloc<pjsua_call_info>();
+    if (_pjsipGlobal.pjsua_call_get_info(_activeCallId, callInfo) != 0) {
+      calloc.free(callInfo);
+      return;
+    }
+    final callConfSlot = callInfo.ref.conf_slot;
+    calloc.free(callInfo);
+    if (callConfSlot == -1) return;
+
+    final status = _isMuted
+        ? _pjsipGlobal.pjsua_conf_connect(0, callConfSlot)
+        : _pjsipGlobal.pjsua_conf_disconnect(0, callConfSlot);
+    if (status != 0) {
+      print("[❌ PJSIP Mute] Ошибка переключения микрофона, код: $status");
+      return;
+    }
+    _isMuted = !_isMuted;
+    print("[🎤 PJSIP Mute] Микрофон ${_isMuted ? 'выключен' : 'включен'}");
+    _emitCallState(
+      callInfoOf(_activeCallId).copyWith(isMuted: _isMuted),
+    );
   }
 
   // ДОБАВЛЯЕМ МЕТОД ДЛЯ ПРИНЯТИЯ ВХОДЯЩЕГО ЗВОНКА
