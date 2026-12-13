@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:ffi' as ffi;
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:ffi/ffi.dart';
@@ -11,10 +12,6 @@ late PjsipBindings _pjsipGlobal;
 
 // Глобальный ID активного звонка (-1 означает, что звонков нет)
 int _activeCallId = -1;
-
-// Флаг "микрофон выключен" и аудио-слот звонка в/conf bridge
-bool _isMuted = false;
-int _activeCallConfSlot = -1;
 
 // Поток для отправки статуса регистрации в графический интерфейс
 final StreamController<int> _regStatusStream =
@@ -129,15 +126,17 @@ class SipCallState {
   bool get isOngoing => hasAudio || hasVideo || isEstablished;
 
   String get remoteDisplay {
-    final n = remoteNumber.trim();
+    final display = remoteDisplayName.trim();
+    if (display.isNotEmpty) return display;
     final name = remoteName.trim();
     if (name.isNotEmpty) return name;
+    final n = remoteNumber.trim();
     if (n.isNotEmpty) return n;
     return 'Неизвестный номер';
   }
 
   String get reasonFor {
-    return _reasonFor(this.lastStatusCode);
+    return _reasonFor(lastStatusCode);
   }
 }
 
@@ -170,10 +169,14 @@ String _extractNumber(String uri) {
 }
 
 // Извлечение отображаемого имени из заголовка вида
-// '"Имя" <sip:номер@сервер>' или просто "sip:номер@сервер"
+// '"Имя" <sip:номер@сервер>', 'Имя <sip:номер@сервер>'
+// или просто "sip:номер@сервер" (тогда имя пустое)
 String _extractDisplayName(String uri) {
-  final match = RegExp(r'^\s*"?([^"<]+)"?\s*<').firstMatch(uri);
-  final name = match?.group(1)?.trim() ?? '';
+  final match = RegExp(r'^\s*(?:=?([^<]*?)=?\s*)?<').firstMatch(uri);
+  if (match == null) return '';
+  var name = (match.group(1) ?? '').trim();
+  // Снимаем кавычки, если заголовок пришёл вида "\"Имя\" <uri>"
+  name = name.replaceAll(RegExp(r'^"|"$'), '');
   return name;
 }
 
@@ -291,12 +294,11 @@ void dartOnCallMediaState(int callId) {
       print(
         "[🎧 PJSIP Media] Звонок занял аудио-слот ID: $callConfSlot. Коммутируем звук...",
       );
-      _activeCallConfSlot = callConfSlot;
       // Слот под номером 0 — это системный микрофон и динамик Mac по умолчанию.
       // Соединяем: звук из АТС (звонка) -> направляем в динамики Mac
       _pjsipGlobal.pjsua_conf_connect(callConfSlot, 0);
       // Соединяем: звук с микрофона Mac -> направляем обратно в АТС (собеседнику)
-      if (!_isMuted) {
+      if (!_lastCallState.isMuted) {
         _pjsipGlobal.pjsua_conf_connect(0, callConfSlot);
       }
       print("[✅ PJSIP Media] Звуковой мост успешно построен в обе стороны!");
@@ -357,8 +359,6 @@ void dartOnCallState(int callId, ffi.Pointer<pjsip_rx_data> rdata) {
         callInfoOf(callId).copyWith(state: "Завершен", isMuted: false),
       );
       _activeCallId = -1; // Сбрасываем ID
-      _activeCallConfSlot = -1;
-      _isMuted = false;
     }
   } else {
     // Если PJSIP не смог прочитать инфо о звонке, значит ID уже невалиден (звонок уничтожен)
@@ -890,8 +890,6 @@ class SipService {
       }
     }
     _activeCallId = -1;
-    _activeCallConfSlot = -1;
-    _isMuted = false;
     _emitCallState(SipCallState(callId: -1, isValid: false, state: "Завершен"));
   }
 
@@ -909,17 +907,18 @@ class SipService {
     calloc.free(callInfo);
     if (callConfSlot == -1) return;
 
-    final status = _isMuted
+    final isMuted = _lastCallState.isMuted;
+    final status = isMuted
         ? _pjsipGlobal.pjsua_conf_connect(0, callConfSlot)
         : _pjsipGlobal.pjsua_conf_disconnect(0, callConfSlot);
     if (status != 0) {
       print("[❌ PJSIP Mute] Ошибка переключения микрофона, код: $status");
       return;
     }
-    _isMuted = !_isMuted;
-    print("[🎤 PJSIP Mute] Микрофон ${_isMuted ? 'выключен' : 'включен'}");
+    final newMuted = !isMuted;
+    print("[🎤 PJSIP Mute] Микрофон ${newMuted ? 'выключен' : 'включен'}");
     _emitCallState(
-      callInfoOf(_activeCallId).copyWith(isMuted: _isMuted),
+      callInfoOf(_activeCallId).copyWith(isMuted: newMuted),
     );
   }
 
